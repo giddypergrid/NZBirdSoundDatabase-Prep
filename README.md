@@ -15,10 +15,24 @@ produced by scripts in this repo (CSVs, embeddings, classifier weights).
 
 | Folder | Contents | Purpose |
 |---|---|---|
-| `MaterialsPrep/` | Reference CSVs + prep scripts | Source-of-truth metadata for every bird species |
-| `BirdClassify/` | AutoGluon training pipeline | Trains the audio → eBird-code classifier |
-| `BirdSoundTraining/` | Earlier classifier experiments | Historical reference, not used in production |
-| `birdTextTraining/` | Sentence-Transformer trainer + search code | Powers `/search-by-description/` semantic search |
+| `MaterialsPrep/` | Reference CSVs + prep scripts + audio embedding pipeline | Source-of-truth metadata; turns raw audio into 1024-d BirdNET vectors |
+| `BirdClassify/` | AutoGluon training pipeline | Trains the audio → eBird-code classifier from those vectors |
+| `birdTextTraining/` | Sentence-Transformer trainer + search code | Pre-computes text embeddings; powers `/search-by-description/` semantic search at runtime |
+
+## End-to-end pipeline
+
+```
+MaterialsPrep/                              BirdClassify/
+  bird_audio.csv  ──┐                         run_autogluon.py
+  train_audio/      ├── embedding/              │
+                    │   process_embeddings.py ──┴──► trained_model/  (consumed by backend)
+                    │
+  bird_descriptions.csv
+                    │
+                    └──► birdTextTraining/precompute_embeddings.py
+                              │
+                              └──► embeddings/  (consumed by backend's /search-by-description/)
+```
 
 ---
 
