@@ -1,0 +1,4 @@
+embeddings/
+.venv/
+__pycache__/
+*.pyc

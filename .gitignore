@@ -1,0 +1,116 @@
+# ─────────────────────────────────────────────────────────────
+# NZBirdSoundDatabase-Prep — root .gitignore
+#
+# Repo scope: data-prep + ML training code only.
+# Backend (DjangoProject) and frontend (bird_sound_frontend) live
+# in their own GitHub repos and are excluded entirely below.
+# All binary artefacts (audio, images, model weights, embeddings)
+# stay out of git — see README.md for how to obtain them.
+# ─────────────────────────────────────────────────────────────
+
+# ── Sibling repos (each has its own GitHub repo) ────────────
+DjangoProject/
+bird_sound_frontend/
+
+# ── Audio (datasets, recordings) ────────────────────────────
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.aac
+*.opus
+*.aiff
+*.au
+*.wma
+
+# ── Images ──────────────────────────────────────────────────
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
+*.bmp
+*.tiff
+*.tif
+*.ico
+
+# ── Video ───────────────────────────────────────────────────
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+
+# ── ML model weights / artefacts ────────────────────────────
+*.pkl
+*.pickle
+*.joblib
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.h5
+*.hdf5
+*.pb
+*.tflite
+*.onnx
+*.bin
+*.npz
+*.npy
+
+# ── Embeddings / large numerical caches ─────────────────────
+*.faiss
+*.index
+**/embeddings/
+**/trained_model/
+
+# ── Whole data folders (belt + braces) ──────────────────────
+MaterialsPrep/train_audio/
+MaterialsPrep/bird_pic/
+BirdClassify/trained_model/
+birdTextTraining/embeddings/
+
+# ── Databases / SQLite caches ───────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Binary executables ──────────────────────────────────────
+*.exe
+*.dll
+
+# ── Archives ────────────────────────────────────────────────
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+.env.local
+
+# ── Notebooks ───────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── IDE ─────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.code-workspace
+
+# ── Google Drive sync junk ──────────────────────────────────
+.tmp.drivedownload/
+.tmp.driveupload/
+
+# ── OS junk ─────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
