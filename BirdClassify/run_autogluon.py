@@ -32,7 +32,7 @@ from helpers import load_data, balance_data, prepare_dataframes, fmt_time
 
 # ── Paths ──────────────────────────────────────────────────
 SCRIPT_DIR    = Path(__file__).resolve().parent
-DB_PATH       = SCRIPT_DIR / "embeddings.db"
+DB_PATH       = SCRIPT_DIR.parent / "MaterialsPrep" / "embedding" / "embeddings.db"
 REPORT_PATH   = SCRIPT_DIR / "benchmark_report.json"
 BENCHMARK_DIR = SCRIPT_DIR / "_autogluon_tmp"
 

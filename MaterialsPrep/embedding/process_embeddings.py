@@ -6,15 +6,16 @@ Reads  ../bird_audio.csv  (filename, eBird)
        ../train_audio/<eBird>/<filename>
 Writes ./embeddings.db    (SQLite, table bird_embeddings)
 
-Each audio file is chunked by birdnetlib's Recording.read_audio_data(),
-each chunk is passed through the BirdNET TFLite model, and the
-1024-dim embedding tensor (output_layer_index - 1) is extracted.
-Per-file embeddings are the mean across chunks.
+Audio pipeline per file:
+  1. Load with librosa at 48 kHz (mono).
+  2. If duration > MIN_TRIM_DURATION: strip first/last TRIM_SECONDS of noise.
+  3. Chunk into 3 s windows; skip any short tail chunk.
+  4. Run each chunk through BirdNET TFLite → 1024-dim embedding.
+  5. Mean across chunks → one vector stored per file.
 
 Runs on Windows and Linux. Uses multiprocessing when NUM_WORKERS > 1.
-A dedicated TFLite interpreter is created with
-`experimental_preserve_all_tensors=True` so the intermediate embedding
-tensor survives `invoke()` on Windows/XNNPACK.
+TFLite interpreter created with experimental_preserve_all_tensors=True so
+the intermediate embedding tensor survives invoke() on Windows/XNNPACK.
 """
 
 import os
@@ -29,7 +30,6 @@ from pathlib import Path
 from typing import Optional, List
 from contextlib import contextmanager
 
-# ── Suppress noisy libraries BEFORE any TF/birdnet import ──
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 
@@ -43,7 +43,7 @@ import numpy as np
 
 
 # ─────────────────────────────────────────────────────────────
-# Config loader
+# Config
 # ─────────────────────────────────────────────────────────────
 WORKSPACE = Path(__file__).resolve().parent
 
@@ -62,14 +62,19 @@ def load_config(env_path: Path) -> dict:
 
 CFG = load_config(WORKSPACE / "config.env")
 
-CSV_PATH       = str((WORKSPACE / CFG["CSV_PATH"]).resolve())
-AUDIO_DIR      = str((WORKSPACE / CFG["AUDIO_DIR"]).resolve())
-DB_PATH        = str((WORKSPACE / CFG["DB_PATH"]).resolve())
-NUM_WORKERS    = int(CFG.get("NUM_WORKERS", "1"))
-TFLITE_THREADS = int(CFG.get("TFLITE_THREADS", "2"))
-BATCH_COMMIT   = int(CFG.get("BATCH_COMMIT", "100"))
-EMBEDDING_DIM  = int(CFG.get("EMBEDDING_DIM", "1024"))
-MAX_ERRORS     = int(CFG.get("MAX_ERRORS_SHOWN", "30"))
+CSV_PATH         = str((WORKSPACE / CFG["CSV_PATH"]).resolve())
+AUDIO_DIR        = str((WORKSPACE / CFG["AUDIO_DIR"]).resolve())
+DB_PATH          = str((WORKSPACE / CFG["DB_PATH"]).resolve())
+NUM_WORKERS      = int(CFG.get("NUM_WORKERS", "1"))
+TFLITE_THREADS   = int(CFG.get("TFLITE_THREADS", "2"))
+BATCH_COMMIT     = int(CFG.get("BATCH_COMMIT", "100"))
+EMBEDDING_DIM    = int(CFG.get("EMBEDDING_DIM", "1024"))
+MAX_ERRORS       = int(CFG.get("MAX_ERRORS_SHOWN", "30"))
+TRIM_SECONDS     = float(CFG.get("TRIM_SECONDS", "0.5"))
+MIN_TRIM_DURATION = float(CFG.get("MIN_TRIM_DURATION", "3.0"))
+
+SAMPLE_RATE   = 48_000          # BirdNET expects 48 kHz
+CHUNK_SAMPLES = SAMPLE_RATE * 3  # 3-second windows = 144 000 samples
 
 
 # ─────────────────────────────────────────────────────────────
@@ -99,6 +104,31 @@ def silent():
     finally:
         sys.stdout = real_out
         sys.stderr = real_err
+
+
+# ─────────────────────────────────────────────────────────────
+# Audio helpers
+# ─────────────────────────────────────────────────────────────
+def load_and_trim(audio_path: str) -> np.ndarray:
+    """Load audio at 48 kHz; trim start/end noise if file is long enough."""
+    import librosa
+    audio, _ = librosa.load(audio_path, sr=SAMPLE_RATE, mono=True)
+    duration = len(audio) / SAMPLE_RATE
+    if duration > MIN_TRIM_DURATION:
+        trim_samples = int(TRIM_SECONDS * SAMPLE_RATE)
+        audio = audio[trim_samples:-trim_samples]
+    return audio
+
+
+def chunk_audio(audio: np.ndarray) -> List[np.ndarray]:
+    """Split into fixed 3 s windows. Pad short tail chunk with zeros."""
+    chunks = []
+    for start in range(0, len(audio), CHUNK_SAMPLES):
+        chunk = audio[start : start + CHUNK_SAMPLES]
+        if len(chunk) < CHUNK_SAMPLES:
+            chunk = np.pad(chunk, (0, CHUNK_SAMPLES - len(chunk)))
+        chunks.append(chunk)
+    return chunks
 
 
 # ─────────────────────────────────────────────────────────────
@@ -187,7 +217,7 @@ class Progress:
 
 
 # ─────────────────────────────────────────────────────────────
-# SQLite database
+# SQLite
 # ─────────────────────────────────────────────────────────────
 def init_db(db_path: str):
     conn = sqlite3.connect(db_path)
@@ -215,13 +245,17 @@ def load_existing(db_path: str) -> set:
 
 
 # ─────────────────────────────────────────────────────────────
-# Worker process
+# Worker
 # ─────────────────────────────────────────────────────────────
 AUDIO_EXTENSIONS = (".flac", ".wav", ".mp3", ".ogg", ".m4a")
 
+_interp    = None
+_input_idx = None
+_emb_idx   = None
+
 
 def find_audio(filename: str, ebird_code: str) -> Optional[str]:
-    base = Path(AUDIO_DIR) / ebird_code
+    base   = Path(AUDIO_DIR) / ebird_code
     direct = base / filename
     if direct.exists():
         return str(direct)
@@ -233,34 +267,26 @@ def find_audio(filename: str, ebird_code: str) -> Optional[str]:
     return None
 
 
-_analyzer = None
-_interp = None
-_input_idx = None
-_emb_idx = None
-
-
 def worker_init():
-    """Load the BirdNET model once per worker process."""
-    global _analyzer, _interp, _input_idx, _emb_idx
+    """Load BirdNET TFLite model once per worker. birdnetlib used only for model path."""
+    global _interp, _input_idx, _emb_idx
 
     with silent():
         from birdnetlib.analyzer import Analyzer
-        _analyzer = Analyzer()
+        analyzer = Analyzer()
 
     import tensorflow.lite as tflite
     _interp = tflite.Interpreter(
-        model_path=_analyzer.model_path,
+        model_path=analyzer.model_path,
         num_threads=TFLITE_THREADS,
         experimental_preserve_all_tensors=True,
     )
     _interp.allocate_tensors()
-    _input_idx = _analyzer.input_layer_index
-    # Embedding tensor lives one index before the classification head.
-    _emb_idx = _analyzer.output_layer_index - 1
+    _input_idx = analyzer.input_layer_index
+    _emb_idx   = analyzer.output_layer_index - 1
 
 
 def worker_process(item):
-    """Process one (filename, ebird_code). Returns a result tuple."""
     filename, ebird_code = item
 
     audio_path = find_audio(filename, ebird_code)
@@ -268,14 +294,10 @@ def worker_process(item):
         return ("miss", f"{filename} — not found in {ebird_code}/")
 
     try:
-        from birdnetlib import Recording
-        with silent():
-            rec = Recording(_analyzer, audio_path)
-            rec.read_audio_data()
-
-        chunks = getattr(rec, "chunks", None)
+        audio  = load_and_trim(audio_path)
+        chunks = chunk_audio(audio)
         if not chunks:
-            return ("err", f"{filename} — no audio chunks")
+            return ("err", f"{filename} — no valid 3 s chunks after trimming")
 
         vectors = []
         for chunk in chunks:
@@ -322,6 +344,7 @@ def main():
     print(f"  Audio  : {AUDIO_DIR}")
     print(f"  DB     : {DB_PATH}")
     print(f"  Workers: {NUM_WORKERS}  (TFLite threads/worker: {TFLITE_THREADS})")
+    print(f"  Trim   : {TRIM_SECONDS}s each end if duration > {MIN_TRIM_DURATION}s")
 
     if not Path(CSV_PATH).is_file():
         print(f"\n  ERROR: CSV not found at {CSV_PATH}")
@@ -330,32 +353,27 @@ def main():
         print(f"\n  ERROR: audio dir not found at {AUDIO_DIR}")
         sys.exit(1)
 
-    # ── Step 1: CSV ──
     print("\n  [1/5] Reading CSV ...")
-    rows = list(load_csv(CSV_PATH))
+    rows  = list(load_csv(CSV_PATH))
     total = len(rows)
     print(f"         {total} files listed.")
 
-    # ── Step 2: Database ──
     print("\n  [2/5] Initializing SQLite ...")
     init_db(DB_PATH)
     existing = load_existing(DB_PATH)
     print(f"         {len(existing)} embeddings already in DB.")
 
-    # ── Step 3: Filter ──
     print("\n  [3/5] Filtering already-done files ...")
-    todo = [(fn, ec) for fn, ec in rows if fn not in existing]
-    skip_count = total - len(todo)
+    todo        = [(fn, ec) for fn, ec in rows if fn not in existing]
+    skip_count  = total - len(todo)
     print(f"         {skip_count} skipped, {len(todo)} to process.")
 
-    # ── Step 4: Prep ──
     print(f"\n  [4/5] Preparing workers ...")
     print(f"         NUM_WORKERS={NUM_WORKERS}  BATCH_COMMIT={BATCH_COMMIT}")
 
-    # ── Step 5: Process ──
     print(f"\n  [5/5] Processing ...\n")
-    progress = Progress(total)
-    progress.skip = skip_count
+    progress       = Progress(total)
+    progress.skip  = skip_count
 
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -382,7 +400,6 @@ def main():
 
     try:
         if NUM_WORKERS <= 1:
-            # Single-process path (simpler, best for Windows debugging).
             worker_init()
             for item in todo:
                 handle(worker_process(item))
