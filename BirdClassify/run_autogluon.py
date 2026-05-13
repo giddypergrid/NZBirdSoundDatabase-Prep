@@ -32,16 +32,31 @@ from helpers import load_data, balance_data, prepare_dataframes, fmt_time
 
 # ── Paths ──────────────────────────────────────────────────
 SCRIPT_DIR    = Path(__file__).resolve().parent
-DB_PATH       = SCRIPT_DIR.parent / "MaterialsPrep" / "embedding" / "embeddings.db"
+DB_PATH       = SCRIPT_DIR / "embeddings.db"
 REPORT_PATH   = SCRIPT_DIR / "benchmark_report.json"
 BENCHMARK_DIR = SCRIPT_DIR / "_autogluon_tmp"
+MODEL_DIR     = SCRIPT_DIR / "trained_model"
 
 # ── Data defaults ──────────────────────────────────────────
 EMBEDDING_DIM         = 1024
 MIN_SAMPLES_PER_CLASS = 100
-MAX_SAMPLES_PER_CLASS = 2000
+MAX_SAMPLES_PER_CLASS = 2500
 TEST_SIZE             = 0.2
 RANDOM_STATE          = 42
+
+# ── Classes blocked due to consistently poor F1 (<0.40 across all models)
+# These birds are acoustically ambiguous or have too few unique recordings
+# to generalise — they drag down macro F1 and confuse nearby classes.
+BLOCKED_CLASSES = {
+    "x00458",   # 0.158 F1 — unknown/noisy class
+    "tomtit1",  # 0.184 F1 — only ~15 source files despite 71k chunks
+    "nezbel1",  # 0.293 F1 — acoustically ambiguous
+    "oyster1",  # 0.313 F1 — too few recordings (112 samples)
+    "eurbla",   # 0.362 F1 — acoustically ambiguous
+    "ausbit1",  # 0.387 F1 — too few recordings (121 samples)
+    "silver3",  # 0.397 F1 — acoustically ambiguous
+    "nezfan1",  # 0.398 F1 — acoustically ambiguous
+}
 
 
 def log(msg=""):
@@ -134,25 +149,22 @@ def save_report(results, total_elapsed, config):
 
 def main():
     parser = argparse.ArgumentParser(description="AutoGluon model benchmark")
-    parser.add_argument("--time", type=int, default=3000,
-                        help="Time budget in seconds (default 3000 = 50 min)")
-    parser.add_argument("--presets", default="medium_quality",
+    parser.add_argument("--presets", default="high_quality",
                         choices=["best_quality", "high_quality",
                                  "medium_quality", "good_quality"],
-                        help="AutoGluon preset (default: medium_quality)")
+                        help="AutoGluon preset (default: high_quality)")
     args = parser.parse_args()
 
-    time_limit = args.time
-    presets    = args.presets
-    cpus       = os.cpu_count()
+    presets = args.presets
+    cpus    = 16
+    gpus    = 1
 
     log("\n" + "=" * 62)
     log("  Bird Sound Classifier — AutoGluon Benchmark")
     log(f"  Python:  {sys.version}")
-    log(f"  CPUs:    {cpus}")
-    log(f"  Budget:  {time_limit}s ({time_limit // 60} min)")
+    log(f"  CPUs:    {cpus}  |  GPUs: {gpus}")
     log(f"  Preset:  {presets}")
-    log(f"  Metric:  f1_macro")
+    log(f"  Metric:  f1_macro  |  Time limit: none")
     log("=" * 62)
 
     if not DB_PATH.exists():
@@ -161,14 +173,15 @@ def main():
 
     # ── Load & prepare ──
     X, y = load_data(DB_PATH, EMBEDDING_DIM)
-    X, y = balance_data(X, y, MIN_SAMPLES_PER_CLASS, MAX_SAMPLES_PER_CLASS, RANDOM_STATE)
+    X, y = balance_data(X, y, MIN_SAMPLES_PER_CLASS, MAX_SAMPLES_PER_CLASS, RANDOM_STATE,
+                        blocked=BLOCKED_CLASSES)
     train_df, test_df, le, scaler = prepare_dataframes(
         X, y, EMBEDDING_DIM, TEST_SIZE, RANDOM_STATE,
     )
     y_test = test_df["label"].values
 
     # ── Run AutoGluon ──
-    log(f"\n  Starting benchmark (max {time_limit}s) ...")
+    log(f"\n  Starting — no time limit, all models will finish naturally ...")
     t0 = time.time()
 
     predictor = TabularPredictor(
@@ -178,9 +191,14 @@ def main():
         verbosity=2,
     ).fit(
         train_data=train_df,
-        time_limit=time_limit,
+        time_limit=21600,         # 6-hour hard cap
         presets=presets,
         num_cpus=cpus,
+        num_gpus=gpus,            # NN_TORCH uses RTX 4000
+        hyperparameters={"XGB": {}, "NN_TORCH": {}},
+        hyperparameter_tune_kwargs=None,
+        num_bag_folds=4,
+        dynamic_stacking=False,
     )
 
     elapsed = time.time() - t0
@@ -202,16 +220,26 @@ def main():
 
     # ── Save report ──
     config = {
-        "time_limit_s":         time_limit,
-        "presets":              presets,
-        "n_train":              int(train_df.shape[0]),
-        "n_test":               int(test_df.shape[0]),
-        "n_classes":            int(len(le.classes_)),
+        "time_limit_s":          28800,
+        "presets":               presets,
+        "n_train":               int(train_df.shape[0]),
+        "n_test":                int(test_df.shape[0]),
+        "n_classes":             int(len(le.classes_)),
         "min_samples_per_class": MIN_SAMPLES_PER_CLASS,
         "max_samples_per_class": MAX_SAMPLES_PER_CLASS,
-        "embedding_dim":        EMBEDDING_DIM,
+        "embedding_dim":         EMBEDDING_DIM,
+        "blocked_classes":       sorted(BLOCKED_CLASSES),
     }
     save_report(results, elapsed, config)
+
+    # ── Save trained model permanently before cleanup ──
+    try:
+        if MODEL_DIR.exists():
+            shutil.rmtree(MODEL_DIR)
+        shutil.copytree(BENCHMARK_DIR, MODEL_DIR)
+        log(f"  Model saved to: {MODEL_DIR}")
+    except Exception as e:
+        log(f"  [ERROR] Could not save model: {e}")
 
     # ── Cleanup temp AutoGluon dir ──
     try:

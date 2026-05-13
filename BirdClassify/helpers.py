@@ -49,13 +49,19 @@ def load_data(db_path: Path, embedding_dim: int = 1024):
 
 
 # ── Balancing ──────────────────────────────────────────────
-def balance_data(X, y, min_samples: int, max_samples: int, random_state: int = 42):
+def balance_data(X, y, min_samples: int, max_samples: int, random_state: int = 42,
+                 blocked: set = None):
     unique, counts = np.unique(y, return_counts=True)
     keep_mask = np.isin(y, unique[counts >= min_samples])
     X, y = X[keep_mask], y[keep_mask]
     dropped = len(unique) - len(np.unique(y))
     if dropped:
         print(f"  Dropped {dropped} classes with < {min_samples} samples")
+
+    if blocked:
+        keep_mask = ~np.isin(y, list(blocked))
+        X, y = X[keep_mask], y[keep_mask]
+        print(f"  Blocked {len(blocked)} classes: {sorted(blocked)}")
 
     unique, counts = np.unique(y, return_counts=True)
     rng = np.random.default_rng(random_state)
